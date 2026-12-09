@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """cfm - multi-account Cloudflare CLI. Stdlib only. Tokens are DPAPI-encrypted at rest."""
-import argparse, base64, ctypes, getpass, hashlib, hmac, json, mimetypes, os, re, secrets, subprocess, sys, time, tomllib
+import argparse, base64, ctypes, getpass, hashlib, hmac, json, mimetypes, os, re, secrets, socket, ssl, subprocess, sys, time, tomllib
 import urllib.error, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -8,10 +8,17 @@ from ctypes import wintypes
 from datetime import datetime, timezone
 from pathlib import Path
 
+VERSION = "1.2.0"
 API = "https://api.cloudflare.com/client/v4"
 ENTROPY = b"cfm.store.v1"
 HERE = Path(__file__).resolve().parent
 _secrets = []
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
 
 
 class CfError(Exception):
@@ -53,7 +60,7 @@ def _dpapi(data, protect):
     fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
     ok = fn(ctypes.byref(inb), None, ctypes.byref(ent), None, None, 0, ctypes.byref(out))
     if not ok:
-        die("cannot decrypt the account store (different Windows user or machine?)")
+        die("cannot decrypt the account store (different Windows user or machine?); a previous copy may exist as d.bak")
     res = ctypes.string_at(out.pbData, out.cbData)
     kernel32.LocalFree(ctypes.cast(out.pbData, ctypes.c_void_p))
     return res
@@ -83,7 +90,13 @@ def load_store():
 
 
 def save_store(data):
-    store_file().write_bytes(_dpapi(json.dumps(data).encode("utf-8"), True))
+    f = store_file()
+    blob = _dpapi(json.dumps(data).encode("utf-8"), True)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_bytes(blob)
+    if f.exists():
+        f.with_suffix(".bak").write_bytes(f.read_bytes())
+    tmp.replace(f)
 
 
 def get_account(alias):
@@ -102,9 +115,9 @@ def get_account(alias):
 
 # ---------- Cloudflare API ----------
 
-def api(acc, method, path, body=None, data=None, ctype=None, query=None, raw=False):
+def api(acc, method, path, body=None, data=None, ctype=None, query=None, raw=False, full=False):
     url = API + path + ("?" + urllib.parse.urlencode(query) if query else "")
-    headers = {"Authorization": "Bearer " + acc["token"], "User-Agent": "cfm/1"}
+    headers = {"Authorization": "Bearer " + acc["token"], "User-Agent": "cfm/" + VERSION}
     payload = data
     if body is not None:
         payload = json.dumps(body).encode("utf-8")
@@ -123,18 +136,33 @@ def api(acc, method, path, body=None, data=None, ctype=None, query=None, raw=Fal
                 continue
             try:
                 errs = json.loads(content).get("errors")
-                raise CfError(f"{method} {path}: HTTP {e.code} {json.dumps(errs)}")
             except ValueError:
                 raise CfError(f"{method} {path}: HTTP {e.code}")
+            raise CfError(f"{method} {path}: HTTP {e.code} {json.dumps(errs)}")
         except urllib.error.URLError as e:
             raise CfError(f"{method} {path}: {e.reason}")
         if raw:
             return content
-        j = json.loads(content)
+        try:
+            j = json.loads(content)
+        except ValueError:
+            raise CfError(f"{method} {path}: response was not JSON")
         if not j.get("success", False):
             raise CfError(f"{method} {path}: {json.dumps(j.get('errors'))}")
-        return j.get("result")
+        return j if full else j.get("result")
     raise CfError("request failed")
+
+
+def api_all(acc, path, query=None, per_page=100):
+    out, page = [], 1
+    while True:
+        j = api(acc, "GET", path, query={**(query or {}), "page": page, "per_page": per_page}, full=True)
+        batch = j.get("result") or []
+        out += batch
+        total = (j.get("result_info") or {}).get("total_pages")
+        if (total and page >= total) or (not total and len(batch) < per_page) or not batch:
+            return out
+        page += 1
 
 
 def aid(acc):
@@ -150,6 +178,13 @@ def multipart(parts):
         out += (content if isinstance(content, bytes) else content.encode("utf-8")) + b"\r\n"
     out += f"--{boundary}--\r\n".encode()
     return out, f"multipart/form-data; boundary={boundary}"
+
+
+def confirm(prompt, expected, yes=False):
+    if yes:
+        return
+    if input(f"{prompt} type '{expected}' to confirm: ").strip() != expected:
+        die("cancelled")
 
 
 # ---------- accounts ----------
@@ -172,7 +207,12 @@ def cmd_accounts(a):
         alias = a.alias
         if alias in st["accounts"] and not a.force:
             die(f"'{alias}' exists; use --force to overwrite")
-        token = getpass.getpass("API token (input hidden): ").strip()
+        if a.token_stdin:
+            if not a.account_id:
+                die("--token-stdin needs --account-id")
+            token = sys.stdin.readline().strip()
+        else:
+            token = getpass.getpass("API token (input hidden): ").strip()
         _secrets.append(token)
         account_id = a.account_id or input("Cloudflare account ID: ").strip()
         if not verify_token(token, account_id):
@@ -231,13 +271,47 @@ def cmd_whoami(a):
 
 def cmd_workers(a):
     _, acc = get_account(a.account)
+    base = f"/accounts/{aid(acc)}/workers/scripts"
     if a.sub == "list":
-        for w in api(acc, "GET", f"/accounts/{aid(acc)}/workers/scripts"):
+        for w in api(acc, "GET", base):
             print(w["id"])
+    elif a.sub == "info":
+        st = api(acc, "GET", f"{base}/{a.name}/settings") or {}
+        print(f"worker: {a.name}\ncompatibility_date: {st.get('compatibility_date')}")
+        for b in st.get("bindings") or []:
+            print(f"  {b.get('type'):16} {b.get('name')}")
+        try:
+            crons = [s["cron"] for s in (api(acc, "GET", f"{base}/{a.name}/schedules") or {}).get("schedules", [])]
+            if crons:
+                print("crons: " + ", ".join(crons))
+        except CfError:
+            pass
+        try:
+            sub = api(acc, "GET", f"/accounts/{aid(acc)}/workers/subdomain")["subdomain"]
+            print(f"url: https://{a.name}.{sub}.workers.dev")
+        except (CfError, KeyError, TypeError):
+            pass
+    elif a.sub == "deployments":
+        for d in (api(acc, "GET", f"{base}/{a.name}/deployments") or {}).get("deployments", []):
+            vers = ", ".join(f"{v['version_id'][:8]}@{v['percentage']}%" for v in d.get("versions", []))
+            print(f"{d['created_on'][:19]}  {d.get('source', ''):10} {vers}")
+    elif a.sub == "rollback":
+        deps = (api(acc, "GET", f"{base}/{a.name}/deployments") or {}).get("deployments", [])
+        singles = [d["versions"][0]["version_id"] for d in deps if len(d.get("versions", [])) == 1]
+        if a.version:
+            target = next((v for v in singles if v.startswith(a.version)), None)
+        else:
+            target = next((v for v in singles if v != (singles[0] if singles else None)), None)
+        if not target:
+            die("no earlier version to roll back to (see: cfm workers deployments <name>)")
+        confirm(f"roll '{a.name}' back to version {target[:8]}?", a.name, a.yes)
+        api(acc, "POST", f"{base}/{a.name}/deployments",
+            body={"strategy": "percentage", "versions": [{"percentage": 100, "version_id": target}],
+                  "annotations": {"workers/message": "rollback via cfm"}})
+        print(f"rolled back to {target[:8]}")
     elif a.sub == "delete":
-        if input(f"delete worker '{a.name}'? type the name to confirm: ").strip() != a.name:
-            die("cancelled")
-        api(acc, "DELETE", f"/accounts/{aid(acc)}/workers/scripts/{a.name}", query={"force": "true"})
+        confirm(f"delete worker '{a.name}'?", a.name, a.yes)
+        api(acc, "DELETE", f"{base}/{a.name}", query={"force": "true"})
         print("deleted")
 
 
@@ -255,6 +329,16 @@ def build_bindings(cfg):
     for s in cfg.get("services") or []:
         b.append({"type": "service", "name": s["binding"], "service": s["service"],
                   **({"environment": s["environment"]} if s.get("environment") else {})})
+    if (cfg.get("ai") or {}).get("binding"):
+        b.append({"type": "ai", "name": cfg["ai"]["binding"]})
+    for q in (cfg.get("queues") or {}).get("producers", []):
+        b.append({"type": "queue", "name": q["binding"], "queue_name": q["queue"]})
+    for ds in cfg.get("analytics_engine_datasets") or []:
+        b.append({"type": "analytics_engine", "name": ds["binding"], "dataset": ds.get("dataset", ds["binding"])})
+    for h in cfg.get("hyperdrive") or []:
+        b.append({"type": "hyperdrive", "name": h["binding"], "id": h["id"]})
+    for v in cfg.get("vectorize") or []:
+        b.append({"type": "vectorize", "name": v["binding"], "index_name": v["index_name"]})
     return b
 
 
@@ -292,6 +376,9 @@ def service_account_bindings(path):
     ]
 
 
+MOD_TYPES = {".js": "application/javascript+module", ".mjs": "application/javascript+module",
+             ".json": "application/json", ".wasm": "application/wasm", ".txt": "text/plain",
+             ".html": "text/plain", ".md": "text/plain", ".bin": "application/octet-stream"}
 _IMPORT = re.compile(r"""(?:from|import)\s+["'](\.[^"']+)["']|import\(\s*["'](\.[^"']+)["']\s*\)""")
 
 
@@ -306,9 +393,11 @@ def collect_es_modules(main_path):
             die(f"missing module: {p}")
         data = p.read_bytes()
         modules[p] = data
+        if p.suffix.lower() not in (".js", ".mjs"):
+            continue
         for m in _IMPORT.finditer(data.decode("utf-8", "replace")):
             spec = m.group(1) or m.group(2)
-            if not spec.endswith((".js", ".mjs")):
+            if Path(spec).suffix.lower() not in MOD_TYPES:
                 spec += ".js"
             queue.append((p.parent / spec).resolve())
     return modules
@@ -350,31 +439,77 @@ def upload_assets(acc, script, assets):
     return jwt
 
 
+def pick_deploy_account(a, cfg):
+    """-> (alias, account, problem). The toml's account_id picks the matching saved account when none
+    was named; a mismatch between the toml and the chosen account is reported as a problem."""
+    st = load_store()
+    toml_id = cfg.get("account_id")
+    alias = a.account
+    if not alias and toml_id and not a.force_account:
+        matches = [k for k, v in st["accounts"].items() if v["id"] == toml_id]
+        if matches:
+            alias = matches[0]
+        else:
+            return None, None, (f"wrangler.toml names account {toml_id}, which is not a saved account: "
+                                f"'cfm accounts add <alias> --account-id {toml_id}', or pass -a / --force-account")
+    alias, acc = get_account(alias)
+    if toml_id and acc["id"] != toml_id and not a.force_account:
+        return alias, acc, (f"wrangler.toml names account {toml_id} but '{alias}' is {acc['id']}: "
+                            "deploying would create/overwrite the worker in the wrong account "
+                            "(use -a <alias of that account>, or --force-account)")
+    return alias, acc, None
+
+
+def sync_routes(acc, name, cfg):
+    routes = cfg.get("routes") or ([cfg["route"]] if cfg.get("route") else [])
+    for r in routes:
+        r = {"pattern": r} if isinstance(r, str) else r
+        pattern = r["pattern"]
+        zid, _ = find_zone(acc, r.get("zone_name") or pattern.split("/")[0].lstrip("*."))
+        if r.get("custom_domain"):
+            api(acc, "PUT", f"/accounts/{aid(acc)}/workers/domains",
+                body={"hostname": pattern, "service": name, "zone_id": zid, "environment": "production"})
+            print(f"custom domain: {pattern}")
+            continue
+        base = f"/zones/{zid}/workers/routes"
+        hit = next((x for x in api(acc, "GET", base) or [] if x["pattern"] == pattern), None)
+        if hit:
+            api(acc, "PUT", f"{base}/{hit['id']}", body={"pattern": pattern, "script": name})
+        else:
+            api(acc, "POST", base, body={"pattern": pattern, "script": name})
+        print(f"route: {pattern}")
+
+
 def cmd_deploy(a):
     cfg_path = Path(a.config).resolve()
     if not cfg_path.exists():
         die(f"{cfg_path} not found")
     cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
     if a.env:
-        cfg = {**cfg, **(cfg.get("env", {}).get(a.env) or {})}
+        envcfg = (cfg.get("env") or {}).get(a.env)
+        if envcfg is None:
+            die(f"no [env.{a.env}] in {cfg_path.name}")
+        cfg = {**cfg, **envcfg, "name": envcfg.get("name") or f"{cfg.get('name')}-{a.env}"}
     name = a.name or cfg.get("name")
     main = cfg.get("main")
-    if not name or not main:
-        die("wrangler.toml needs 'name' and 'main'")
+    assets_cfg = cfg.get("assets") or {}
+    if not name or not (main or assets_cfg.get("directory")):
+        die("wrangler.toml needs 'name' and 'main' (or an [assets] directory)")
     root = cfg_path.parent
-    main_path = (root / main).resolve()
-    if not main_path.is_file():
-        die(f"{main_path} not found")
-    found = collect_es_modules(main_path)
-    base = Path(os.path.commonpath([str(p.parent) for p in found]))
-    modules = {p.relative_to(base).as_posix(): c for p, c in found.items()}
-    main_name = main_path.relative_to(base).as_posix()
+    modules, main_name = {}, None
+    if main:
+        main_path = (root / main).resolve()
+        if not main_path.is_file():
+            die(f"{main_path} not found")
+        found = collect_es_modules(main_path)
+        base = Path(os.path.commonpath([str(p.parent) for p in found]))
+        modules = {p.relative_to(base).as_posix(): c for p, c in found.items()}
+        main_name = main_path.relative_to(base).as_posix()
     bindings = build_bindings(cfg)
     sa = find_service_account(root, a.service_account)
     if sa:
         bindings += service_account_bindings(sa)
         print(f"firebase service account: {sa.name}")
-    assets_cfg = cfg.get("assets") or {}
     assets_dir = (root / assets_cfg["directory"]).resolve() if assets_cfg.get("directory") else None
     if assets_cfg.get("binding"):
         bindings.append({"type": "assets", "name": assets_cfg["binding"]})
@@ -385,23 +520,39 @@ def cmd_deploy(a):
         assets = collect_assets(assets_dir)
     assets_conf = {k: v for k, v in assets_cfg.items()
                    if k in ("html_handling", "not_found_handling", "run_worker_first")}
+    for fname in ("_headers", "_redirects"):
+        if assets_dir and not a.no_assets and (assets_dir / fname).is_file():
+            assets_conf[fname] = (assets_dir / fname).read_text(encoding="utf-8")
     meta = {
-        "main_module": main_name,
         "compatibility_date": cfg.get("compatibility_date", time.strftime("%Y-%m-%d")),
         "bindings": bindings,
         "keep_bindings": ["secret_text", "secret_key"],
     }
-    if cfg.get("compatibility_flags"):
-        meta["compatibility_flags"] = cfg["compatibility_flags"]
+    if main_name:
+        meta["main_module"] = main_name
+    for k in ("compatibility_flags", "limits", "placement", "observability"):
+        if cfg.get(k):
+            meta[k] = cfg[k]
+    for unsupported in ("durable_objects", "migrations"):
+        if cfg.get(unsupported):
+            print(f"warning: [{unsupported}] is not supported by cfm and will be ignored", file=sys.stderr)
+    if a.dry_run and not load_store()["accounts"]:
+        alias, acc, problem = None, None, None
+    else:
+        alias, acc, problem = pick_deploy_account(a, cfg)
     if a.dry_run:
         shown = {**meta, "bindings": redact_bindings(bindings)}
         if assets:
             shown["assets"] = {"jwt": "<completion-token>", **({"config": assets_conf} if assets_conf else {})}
         print(json.dumps({"worker": name, "modules": sorted(modules),
                           "assets": len(assets), "metadata": shown}, indent=2))
+        print(f"target account: {alias or '(not resolved)'}")
+        if problem:
+            print(f"WARNING: {redact(problem)}")
         print("(dry run; nothing sent)")
         return
-    alias, acc = get_account(a.account)
+    if problem:
+        die(problem)
     for b in bindings:
         if b["type"] == "secret_text":
             _secrets.append(b["text"])
@@ -412,63 +563,161 @@ def cmd_deploy(a):
             meta["assets"]["config"] = assets_conf
     body, ctype = multipart(
         [("metadata", None, "application/json", json.dumps(meta))]
-        + [(n, n, "application/javascript+module", c) for n, c in modules.items()])
+        + [(n, n, MOD_TYPES.get(Path(n).suffix.lower(), MOD_TYPES[".js"]), c) for n, c in modules.items()])
     api(acc, "PUT", f"/accounts/{aid(acc)}/workers/scripts/{name}", data=body, ctype=ctype)
-    if cfg.get("workers_dev", True) and not a.no_subdomain:
-        api(acc, "POST", f"/accounts/{aid(acc)}/workers/scripts/{name}/subdomain", body={"enabled": True})
+    wd = cfg.get("workers_dev", True)
+    if not a.no_subdomain and ("workers_dev" in cfg or wd):
+        api(acc, "POST", f"/accounts/{aid(acc)}/workers/scripts/{name}/subdomain", body={"enabled": bool(wd)})
     crons = (cfg.get("triggers") or {}).get("crons")
     if crons is not None:
         api(acc, "PUT", f"/accounts/{aid(acc)}/workers/scripts/{name}/schedules",
             body=[{"cron": c} for c in crons])
-    try:
-        sub = api(acc, "GET", f"/accounts/{aid(acc)}/workers/subdomain")["subdomain"]
-        print(f"live: https://{name}.{sub}.workers.dev")
-    except (CfError, KeyError, TypeError):
-        print("deployed")
+    sync_routes(acc, name, cfg)
+    if wd:
+        try:
+            sub = api(acc, "GET", f"/accounts/{aid(acc)}/workers/subdomain")["subdomain"]
+            print(f"live: https://{name}.{sub}.workers.dev")
+            return
+        except (CfError, KeyError, TypeError):
+            pass
+    print("deployed")
+
+
+# ---------- secrets ----------
+
+def read_kv_file(path):
+    text = Path(path).read_text(encoding="utf-8")
+    if str(path).lower().endswith(".json"):
+        return {str(k): v if isinstance(v, str) else json.dumps(v) for k, v in json.loads(text).items()}
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+            v = v[1:-1]
+        out[k.strip()] = v
+    return out
 
 
 def cmd_secret(a):
     _, acc = get_account(a.account)
+    base = f"/accounts/{aid(acc)}/workers/scripts/{a.worker}/secrets"
     if a.sub == "put":
-        value = getpass.getpass(f"value for {a.key} (input hidden): ")
+        value = sys.stdin.read().rstrip("\r\n") if a.stdin else getpass.getpass(f"value for {a.key} (input hidden): ")
         _secrets.append(value)
-        api(acc, "PUT", f"/accounts/{aid(acc)}/workers/scripts/{a.worker}/secrets",
-            body={"name": a.key, "text": value, "type": "secret_text"})
+        api(acc, "PUT", base, body={"name": a.key, "text": value, "type": "secret_text"})
         print("secret set")
+    elif a.sub == "bulk":
+        pairs = read_kv_file(a.file)
+        _secrets.extend(pairs.values())
+        for k, v in pairs.items():
+            api(acc, "PUT", base, body={"name": k, "text": v, "type": "secret_text"})
+            print(f"set {k}")
     elif a.sub == "list":
-        for s in api(acc, "GET", f"/accounts/{aid(acc)}/workers/scripts/{a.worker}/secrets"):
+        for s in api(acc, "GET", base):
             print(s["name"])
     elif a.sub == "delete":
-        api(acc, "DELETE", f"/accounts/{aid(acc)}/workers/scripts/{a.worker}/secrets/{a.key}")
+        api(acc, "DELETE", f"{base}/{a.key}")
         print("deleted")
 
 
 # ---------- KV ----------
+
+def kv_keys(acc, base, ns, prefix=None):
+    names, cursor = [], None
+    while True:
+        q = {"limit": 1000, **({"prefix": prefix} if prefix else {}), **({"cursor": cursor} if cursor else {})}
+        j = api(acc, "GET", f"{base}/{ns}/keys", query=q, full=True)
+        names += [k["name"] for k in j.get("result") or []]
+        cursor = (j.get("result_info") or {}).get("cursor")
+        if not cursor:
+            return names
+
 
 def cmd_kv(a):
     _, acc = get_account(a.account)
     base = f"/accounts/{aid(acc)}/storage/kv/namespaces"
     q = lambda k: urllib.parse.quote(k, safe="")
     if a.sub == "list":
-        for n in api(acc, "GET", base, query={"per_page": 100}):
+        for n in api_all(acc, base):
             print(f"{n['id']}  {n['title']}")
     elif a.sub == "create":
         print(api(acc, "POST", base, body={"title": a.title})["id"])
+    elif a.sub == "delete-ns":
+        confirm(f"delete KV namespace {a.ns} and ALL its keys?", a.ns, a.yes)
+        api(acc, "DELETE", f"{base}/{a.ns}")
+        print("deleted")
     elif a.sub == "keys":
-        for k in api(acc, "GET", f"{base}/{a.ns}/keys", query={"limit": 1000}):
-            print(k["name"])
+        print("\n".join(kv_keys(acc, base, a.ns, a.prefix)))
     elif a.sub == "get":
         sys.stdout.buffer.write(api(acc, "GET", f"{base}/{a.ns}/values/{q(a.key)}", raw=True))
     elif a.sub == "put":
         val = Path(a.file).read_bytes() if a.file else a.value.encode("utf-8")
-        api(acc, "PUT", f"{base}/{a.ns}/values/{q(a.key)}", data=val, ctype="application/octet-stream")
+        api(acc, "PUT", f"{base}/{a.ns}/values/{q(a.key)}", data=val, ctype="application/octet-stream",
+            query={"expiration_ttl": a.ttl} if a.ttl else None)
         print("stored")
     elif a.sub == "delete":
         api(acc, "DELETE", f"{base}/{a.ns}/values/{q(a.key)}")
         print("deleted")
+    elif a.sub == "bulk-put":
+        data = json.loads(Path(a.file).read_text(encoding="utf-8"))
+        items = data if isinstance(data, list) else [{"key": k, "value": v if isinstance(v, str) else json.dumps(v)}
+                                                     for k, v in data.items()]
+        for i in range(0, len(items), 10000):
+            api(acc, "PUT", f"{base}/{a.ns}/bulk", body=items[i:i + 10000])
+        print(f"stored {len(items)} key(s)")
+    elif a.sub == "bulk-delete":
+        keys = json.loads(Path(a.file).read_text(encoding="utf-8"))
+        confirm(f"delete {len(keys)} key(s) from {a.ns}?", a.ns, a.yes)
+        for i in range(0, len(keys), 10000):
+            api(acc, "DELETE", f"{base}/{a.ns}/bulk", body=keys[i:i + 10000])
+        print(f"deleted {len(keys)} key(s)")
 
 
-# ---------- R2 (bucket admin via API; large uploads via S3 multipart) ----------
+# ---------- D1 ----------
+
+def d1_find(acc, ref):
+    for d in api_all(acc, f"/accounts/{aid(acc)}/d1/database"):
+        if ref in (d["uuid"], d["name"]):
+            return d["uuid"]
+    raise CfError(f"no D1 database named or with id {ref!r} (see: cfm d1 list)")
+
+
+def cmd_d1(a):
+    _, acc = get_account(a.account)
+    base = f"/accounts/{aid(acc)}/d1/database"
+    if a.sub == "list":
+        for d in api_all(acc, base):
+            print(f"{d['uuid']}  {d['name']}")
+    elif a.sub == "create":
+        body = {"name": a.name}
+        if a.location:
+            body["primary_location_hint"] = a.location
+        print(api(acc, "POST", base, body=body)["uuid"])
+    elif a.sub == "info":
+        d = api(acc, "GET", f"{base}/{d1_find(acc, a.db)}")
+        print(json.dumps({k: d.get(k) for k in ("uuid", "name", "version", "num_tables", "file_size", "created_at")}, indent=2))
+    elif a.sub == "delete":
+        confirm(f"delete D1 database '{a.db}' and ALL its data?", a.db, a.yes)
+        api(acc, "DELETE", f"{base}/{d1_find(acc, a.db)}")
+        print("deleted")
+    elif a.sub == "query":
+        sql = Path(a.file).read_text(encoding="utf-8") if a.file else a.sql
+        if not sql or not sql.strip():
+            die("give SQL as an argument or with --file")
+        res = api(acc, "POST", f"{base}/{d1_find(acc, a.db)}/query", body={"sql": sql})
+        for i, r in enumerate(res or [], 1):
+            rows = r.get("results") or []
+            meta = r.get("meta") or {}
+            print(f"[{i}] ok={r.get('success')} rows={len(rows)} changes={meta.get('changes')}")
+            for row in rows[:a.max_rows]:
+                print("   " + json.dumps(row, ensure_ascii=False))
+
+
+# ---------- R2: buckets/objects via REST, big uploads via S3 multipart ----------
 
 def r2_creds(acc):
     r2 = acc.get("r2")
@@ -479,6 +728,10 @@ def r2_creds(acc):
 
 def _hm(key, msg):
     return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def sigv4_key(secret, day, region="auto", service="s3"):
+    return _hm(_hm(_hm(_hm(("AWS4" + secret).encode(), day), region), service), "aws4_request")
 
 
 def r2_s3(method, acc, path, query, payload=b"", extra=None, retries=4):
@@ -496,8 +749,7 @@ def r2_s3(method, acc, path, query, payload=b"", extra=None, retries=4):
     canon = "\n".join([method, uri, qs, "".join(f"{h}:{hdrs[h]}\n" for h in names), ";".join(names), phash])
     scope = f"{day}/auto/s3/aws4_request"
     sts = "\n".join(["AWS4-HMAC-SHA256", amz, scope, hashlib.sha256(canon.encode()).hexdigest()])
-    k = _hm(_hm(_hm(_hm(("AWS4" + secret).encode(), day), "auto"), "s3"), "aws4_request")
-    sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+    sig = hmac.new(sigv4_key(secret, day), sts.encode(), hashlib.sha256).hexdigest()
     send = dict(extra or {})
     send.update({"Host": host, "X-Amz-Content-Sha256": phash, "X-Amz-Date": amz,
                  "Authorization": f"AWS4-HMAC-SHA256 Credential={access}/{scope}, "
@@ -599,17 +851,66 @@ def r2_upload(acc, a):
     print(f"done: {a.bucket}/{key}")
 
 
+def r2_public(acc, bucket, enabled=True):
+    res = api(acc, "PUT", f"/accounts/{aid(acc)}/r2/buckets/{bucket}/domains/managed", body={"enabled": enabled}) or {}
+    domain = res.get("domain")
+    print(f"public URL: https://{domain}/" if enabled and domain else f"public access {'enabled' if enabled else 'disabled'}")
+
+
 def cmd_r2(a):
     _, acc = get_account(a.account)
     base = f"/accounts/{aid(acc)}/r2/buckets"
+    obj = lambda bucket, key: f"{base}/{bucket}/objects/{urllib.parse.quote(key, safe='/')}"
     if a.sub == "list":
         for b in api(acc, "GET", base)["buckets"]:
             print(b["name"])
     elif a.sub == "create":
         api(acc, "POST", base, body={"name": a.name})
         print("created")
+        if a.public:
+            r2_public(acc, a.name)
+    elif a.sub == "public":
+        r2_public(acc, a.bucket, not a.disable)
     elif a.sub == "delete":
+        confirm(f"delete R2 bucket '{a.name}'?", a.name, a.yes)
         api(acc, "DELETE", f"{base}/{a.name}")
+        print("deleted")
+    elif a.sub == "ls":
+        cursor, n = None, 0
+        while True:
+            q = {"per_page": 1000, **({"prefix": a.prefix} if a.prefix else {}), **({"cursor": cursor} if cursor else {})}
+            j = api(acc, "GET", f"{base}/{a.bucket}/objects", query=q, full=True)
+            res = j.get("result")
+            for o in (res if isinstance(res, list) else (res or {}).get("objects", [])):
+                n += 1
+                print(f"{o.get('key'):50} {o.get('size', 0):>12,}  {str(o.get('last_modified') or o.get('uploaded') or '')[:19]}")
+            cursor = (j.get("result_info") or {}).get("cursor")
+            if not cursor:
+                break
+        print(f"{n} object(s)")
+    elif a.sub == "get":
+        data = api(acc, "GET", obj(a.bucket, a.key), raw=True)
+        if a.output:
+            Path(a.output).write_bytes(data)
+            print(f"wrote {len(data):,} bytes to {a.output}")
+        else:
+            sys.stdout.buffer.write(data)
+    elif a.sub == "put":
+        src = Path(a.path)
+        if not src.exists():
+            die(f"not found: {src}")
+        prefix = (a.prefix or "").strip("/")
+        files = [(f"{prefix}/{p.relative_to(src).as_posix()}" if prefix else p.relative_to(src).as_posix(), p)
+                 for p in sorted(src.rglob("*")) if p.is_file()] if src.is_dir() else \
+                [(a.key or (f"{prefix}/{src.name}" if prefix else src.name), src)]
+        for key, p in files:
+            if p.stat().st_size > 300 * 1024 * 1024:
+                die(f"{p} is over 300 MB; use 'cfm r2 upload' (multipart) for it")
+            api(acc, "PUT", obj(a.bucket, key), data=p.read_bytes(),
+                ctype=mimetypes.guess_type(p.name)[0] or "application/octet-stream", raw=True)
+            print(f"  put {key}  ({p.stat().st_size:,} bytes)")
+    elif a.sub == "rm":
+        api(acc, "DELETE", obj(a.bucket, a.key), raw=True)
         print("deleted")
     elif a.sub == "upload":
         r2_upload(acc, a)
@@ -623,7 +924,7 @@ def cmd_r2(a):
         print("aborted")
 
 
-# ---------- DNS / custom domains ----------
+# ---------- DNS / routes / custom domains ----------
 
 def find_zone(acc, hostname):
     parts = hostname.split(".")
@@ -638,13 +939,13 @@ def find_zone(acc, hostname):
 def cmd_dns(a):
     _, acc = get_account(a.account)
     if a.sub == "zones":
-        for z in api(acc, "GET", "/zones", query={"account.id": aid(acc), "per_page": 50}):
+        for z in api_all(acc, "/zones", {"account.id": aid(acc)}, per_page=50):
             print(f"{z['id']}  {z['name']}  {z['status']}")
         return
     zid, _zone = find_zone(acc, a.zone)
     base = f"/zones/{zid}/dns_records"
     if a.sub == "list":
-        for r in api(acc, "GET", base, query={"per_page": 200}):
+        for r in api_all(acc, base, per_page=500):
             print(f"{r['id']}  {r['type']:6} {r['name']:40} {r['content']}  proxied={r.get('proxied')}")
     elif a.sub == "add":
         rec = {"type": a.type, "name": a.name, "content": a.content, "proxied": a.proxied,
@@ -667,7 +968,7 @@ def cmd_dns(a):
         api(acc, "POST", f"/zones/{zid}/purge_cache", body=body)
         print("purged")
     elif a.sub == "delete":
-        found = [r for r in api(acc, "GET", base, query={"per_page": 200}) if a.id_or_name in (r["id"], r["name"])]
+        found = [r for r in api_all(acc, base, per_page=500) if a.id_or_name in (r["id"], r["name"])]
         if len(found) != 1:
             die(f"{len(found)} records match '{a.id_or_name}'; use the record id")
         api(acc, "DELETE", f"{base}/{found[0]['id']}")
@@ -680,6 +981,153 @@ def cmd_domain(a):
     api(acc, "PUT", f"/accounts/{aid(acc)}/workers/domains",
         body={"hostname": a.hostname, "service": a.worker, "zone_id": zid, "environment": "production"})
     print(f"{a.hostname} -> worker '{a.worker}'")
+
+
+def cmd_domains(a):
+    _, acc = get_account(a.account)
+    base = f"/accounts/{aid(acc)}/workers/domains"
+    items = api(acc, "GET", base) or []
+    if a.sub == "list":
+        for d in items:
+            print(f"{d['hostname']:40} -> {d['service']}  ({d.get('environment')})")
+    elif a.sub == "remove":
+        hit = next((d for d in items if d["hostname"] == a.hostname), None)
+        if not hit:
+            die(f"no custom domain {a.hostname!r} in this account")
+        api(acc, "DELETE", f"{base}/{hit['id']}")
+        print("removed")
+
+
+def cmd_routes(a):
+    _, acc = get_account(a.account)
+    zid, _ = find_zone(acc, a.zone)
+    base = f"/zones/{zid}/workers/routes"
+    if a.sub == "list":
+        for r in api(acc, "GET", base) or []:
+            print(f"{r['id']}  {r['pattern']:40} -> {r.get('script')}")
+    elif a.sub == "add":
+        api(acc, "POST", base, body={"pattern": a.pattern, "script": a.worker})
+        print("added")
+    elif a.sub == "delete":
+        hit = next((r for r in api(acc, "GET", base) or [] if a.id_or_pattern in (r["id"], r["pattern"])), None)
+        if not hit:
+            die(f"no route {a.id_or_pattern!r} in this zone")
+        api(acc, "DELETE", f"{base}/{hit['id']}")
+        print("deleted")
+
+
+# ---------- tail (live logs over a websocket) ----------
+
+def ws_send(sock, opcode, data=b""):
+    mask = os.urandom(4)
+    sock.sendall(bytes([0x80 | opcode, 0x80 | len(data)]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+
+def ws_messages(sock, rest=b"", deadline=None):
+    """Yield complete text messages; answers pings; ends on close or when the deadline passes."""
+    buf = rest
+
+    def need(n):
+        nonlocal buf
+        while len(buf) < n:
+            try:
+                chunk = sock.recv(65536)
+            except socket.timeout:
+                if deadline and time.time() > deadline:
+                    raise EOFError
+                continue
+            if not chunk:
+                raise EOFError
+            buf += chunk
+        out, buf = buf[:n], buf[n:]
+        return out
+
+    msg = b""
+    try:
+        while True:
+            b1, b2 = need(2)
+            fin, op, ln = b1 >> 7, b1 & 0x0F, b2 & 0x7F
+            if ln == 126:
+                ln = int.from_bytes(need(2), "big")
+            elif ln == 127:
+                ln = int.from_bytes(need(8), "big")
+            mask = need(4) if b2 >> 7 else b""
+            data = need(ln)
+            if mask:
+                data = bytes(x ^ mask[i % 4] for i, x in enumerate(data))
+            if op == 8:
+                return
+            if op == 9:
+                ws_send(sock, 10, data[:125])
+            elif op in (0, 1, 2):
+                msg += data
+                if fin:
+                    yield msg.decode("utf-8", "replace")
+                    msg = b""
+    except EOFError:
+        return
+
+
+def ws_connect(url, protocol):
+    u = urllib.parse.urlparse(url)
+    sock = ssl.create_default_context().wrap_socket(
+        socket.create_connection((u.hostname, u.port or 443), timeout=30), server_hostname=u.hostname)
+    key = base64.b64encode(os.urandom(16)).decode()
+    path = (u.path or "/") + (("?" + u.query) if u.query else "")
+    sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {u.hostname}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                  f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+                  f"Sec-WebSocket-Protocol: {protocol}\r\n\r\n").encode())
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise CfError("websocket closed during the handshake")
+        buf += chunk
+    head, _, rest = buf.partition(b"\r\n\r\n")
+    status = head.split(b"\r\n")[0].decode("latin-1")
+    if " 101 " not in status + " ":
+        raise CfError(f"websocket upgrade refused: {status}")
+    sock.settimeout(1.0)
+    return sock, rest
+
+
+def format_tail_event(ev):
+    ts = datetime.fromtimestamp((ev.get("eventTimestamp") or 0) / 1000, timezone.utc).strftime("%H:%M:%S")
+    e = ev.get("event") or {}
+    req = e.get("request") or {}
+    head = f"{ev.get('outcome', '?')}" if not req else f"{req.get('method', '')} {req.get('url', '')} -> {(e.get('response') or {}).get('status', ev.get('outcome'))}"
+    lines = [f"[{ts}] {head}"]
+    for lg in ev.get("logs") or []:
+        lines.append(f"    {lg.get('level', 'log')}: " + " ".join(str(m) for m in lg.get("message") or []))
+    for ex in ev.get("exceptions") or []:
+        lines.append(f"    EXCEPTION {ex.get('name')}: {ex.get('message')}")
+    return "\n".join(lines)
+
+
+def cmd_tail(a):
+    _, acc = get_account(a.account)
+    base = f"/accounts/{aid(acc)}/workers/scripts/{a.worker}/tails"
+    t = api(acc, "POST", base, body={})
+    sock, rest = ws_connect(t["url"], "trace-v1")
+    print(f"tailing {a.worker} (Ctrl-C to stop)", file=sys.stderr)
+    deadline = time.time() + a.seconds if a.seconds else None
+    try:
+        for raw in ws_messages(sock, rest, deadline):
+            try:
+                ev = json.loads(raw)
+            except ValueError:
+                continue
+            print(json.dumps(ev) if a.json else format_tail_event(ev), flush=True)
+            if deadline and time.time() > deadline:
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            sock.close()
+            api(acc, "DELETE", f"{base}/{t['id']}")
+        except (CfError, OSError):
+            pass
 
 
 # ---------- self management ----------
@@ -701,9 +1149,12 @@ def cmd_uninstall(a):
 
 def build_parser():
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("-a", "--account", default=argparse.SUPPRESS, help="account alias (default: current default)")
-    p = argparse.ArgumentParser(prog="cfm", description="Multi-account Cloudflare CLI", parents=[common])
-    p.set_defaults(account=None)
+    common.add_argument("-a", "--account", default=argparse.SUPPRESS, help="account alias (default: current default, or $CFM_ACCOUNT)")
+    yes = argparse.ArgumentParser(add_help=False)
+    yes.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt")
+    p = argparse.ArgumentParser(prog="cfm", description="Multi-account Cloudflare CLI")
+    p.add_argument("--version", action="version", version="cfm " + VERSION)
+    p.add_argument("-a", "--account", dest="account_global", default=None, help="account alias (default: current default, or $CFM_ACCOUNT)")
     sp = p.add_subparsers(dest="cmd", required=True)
 
     def add(name, fn, **kw):
@@ -714,31 +1165,40 @@ def build_parser():
     def sub(parser):
         return parser.add_subparsers(dest="sub", required=True)
 
+    def leaf(ss, name, **kw):
+        return ss.add_parser(name, parents=[yes], **kw)
+
     s = add("accounts", cmd_accounts, help="manage saved accounts")
     ss = sub(s)
     x = ss.add_parser("add"); x.add_argument("alias"); x.add_argument("--account-id"); x.add_argument("--force", action="store_true")
+    x.add_argument("--token-stdin", action="store_true", help="read the token from stdin (e.g. `cfm accounts add x --account-id ID --token-stdin < token.txt`)")
     ss.add_parser("list")
     x = ss.add_parser("use"); x.add_argument("alias")
     x = ss.add_parser("remove"); x.add_argument("alias")
     x = ss.add_parser("check"); x.add_argument("alias", nargs="?")
-    x = ss.add_parser("r2", help="save R2 S3 credentials for an account"); x.add_argument("alias")
+    x = ss.add_parser("r2", help="save R2 S3 credentials (needed only for multipart upload)"); x.add_argument("alias")
 
     add("whoami", cmd_whoami, help="verify the current account and token")
 
-    s = add("workers", cmd_workers, help="list or delete workers")
+    s = add("workers", cmd_workers, help="list, inspect, roll back or delete workers")
     ss = sub(s)
     ss.add_parser("list")
-    x = ss.add_parser("delete"); x.add_argument("name")
+    x = ss.add_parser("info"); x.add_argument("name")
+    x = ss.add_parser("deployments"); x.add_argument("name")
+    x = leaf(ss, "rollback"); x.add_argument("name"); x.add_argument("--version", help="version id (prefix ok); default: the previous one")
+    x = leaf(ss, "delete"); x.add_argument("name")
 
     s = add("deploy", cmd_deploy, help="deploy a worker from wrangler.toml")
     s.add_argument("-c", "--config", default="wrangler.toml")
     s.add_argument("--name"); s.add_argument("--env"); s.add_argument("--dry-run", action="store_true")
     s.add_argument("--service-account", help="Firebase service-account JSON (default: *firebase-adminsdk*.json next to wrangler.toml)")
     s.add_argument("--no-assets", action="store_true"); s.add_argument("--no-subdomain", action="store_true")
+    s.add_argument("--force-account", action="store_true", help="deploy even if wrangler.toml names a different account_id")
 
     s = add("secret", cmd_secret, help="worker secrets")
     ss = sub(s)
-    x = ss.add_parser("put"); x.add_argument("worker"); x.add_argument("key")
+    x = ss.add_parser("put"); x.add_argument("worker"); x.add_argument("key"); x.add_argument("--stdin", action="store_true", help="read the value from stdin")
+    x = ss.add_parser("bulk"); x.add_argument("worker"); x.add_argument("file", help=".json or KEY=VALUE file")
     x = ss.add_parser("list"); x.add_argument("worker")
     x = ss.add_parser("delete"); x.add_argument("worker"); x.add_argument("key")
 
@@ -746,17 +1206,34 @@ def build_parser():
     ss = sub(s)
     ss.add_parser("list")
     x = ss.add_parser("create"); x.add_argument("title")
-    x = ss.add_parser("keys"); x.add_argument("ns")
+    x = leaf(ss, "delete-ns"); x.add_argument("ns")
+    x = ss.add_parser("keys"); x.add_argument("ns"); x.add_argument("--prefix")
     x = ss.add_parser("get"); x.add_argument("ns"); x.add_argument("key")
-    x = ss.add_parser("put"); x.add_argument("ns"); x.add_argument("key"); x.add_argument("value", nargs="?", default=""); x.add_argument("--file")
+    x = ss.add_parser("put"); x.add_argument("ns"); x.add_argument("key"); x.add_argument("value", nargs="?", default=""); x.add_argument("--file"); x.add_argument("--ttl", type=int, help="expire after N seconds")
     x = ss.add_parser("delete"); x.add_argument("ns"); x.add_argument("key")
+    x = ss.add_parser("bulk-put"); x.add_argument("ns"); x.add_argument("file", help='JSON list of {"key","value"} or an object')
+    x = leaf(ss, "bulk-delete"); x.add_argument("ns"); x.add_argument("file", help="JSON list of keys")
 
-    s = add("r2", cmd_r2, help="R2 buckets and multipart uploads")
+    s = add("d1", cmd_d1, help="D1 databases: list, create, info, delete, run SQL")
     ss = sub(s)
     ss.add_parser("list")
-    x = ss.add_parser("create"); x.add_argument("name")
-    x = ss.add_parser("delete"); x.add_argument("name")
-    x = ss.add_parser("upload"); x.add_argument("bucket"); x.add_argument("file"); x.add_argument("--key")
+    x = ss.add_parser("create"); x.add_argument("name"); x.add_argument("--location", help="location hint: wnam enam weur eeur apac oc")
+    x = ss.add_parser("info"); x.add_argument("db")
+    x = leaf(ss, "delete"); x.add_argument("db")
+    x = ss.add_parser("query"); x.add_argument("db", help="database name or id"); x.add_argument("sql", nargs="?", default="")
+    x.add_argument("--file", help="run a .sql file (several statements ok)"); x.add_argument("--max-rows", type=int, default=20)
+
+    s = add("r2", cmd_r2, help="R2 buckets, objects and multipart uploads")
+    ss = sub(s)
+    ss.add_parser("list")
+    x = ss.add_parser("create"); x.add_argument("name"); x.add_argument("--public", action="store_true", help="also enable the r2.dev public URL")
+    x = ss.add_parser("public"); x.add_argument("bucket"); x.add_argument("--disable", action="store_true")
+    x = leaf(ss, "delete"); x.add_argument("name")
+    x = ss.add_parser("ls"); x.add_argument("bucket"); x.add_argument("--prefix")
+    x = ss.add_parser("get"); x.add_argument("bucket"); x.add_argument("key"); x.add_argument("-o", "--output")
+    x = ss.add_parser("put"); x.add_argument("bucket"); x.add_argument("path", help="file or directory"); x.add_argument("--key"); x.add_argument("--prefix")
+    x = ss.add_parser("rm"); x.add_argument("bucket"); x.add_argument("key")
+    x = ss.add_parser("upload", help="resumable multipart upload for big files (needs 'accounts r2')"); x.add_argument("bucket"); x.add_argument("file"); x.add_argument("--key")
     x.add_argument("--part-size", type=int, default=64, help="MiB per part"); x.add_argument("--threads", type=int, default=4)
     x = ss.add_parser("abort"); x.add_argument("bucket"); x.add_argument("key"); x.add_argument("--upload-id")
 
@@ -773,18 +1250,36 @@ def build_parser():
     s = add("domain", cmd_domain, help="attach a custom domain to a worker")
     s.add_argument("hostname"); s.add_argument("worker")
 
+    s = add("domains", cmd_domains, help="list or remove worker custom domains")
+    ss = sub(s)
+    ss.add_parser("list")
+    x = ss.add_parser("remove"); x.add_argument("hostname")
+
+    s = add("routes", cmd_routes, help="worker routes on a zone")
+    ss = sub(s)
+    x = ss.add_parser("list"); x.add_argument("zone")
+    x = ss.add_parser("add"); x.add_argument("zone"); x.add_argument("pattern"); x.add_argument("worker")
+    x = ss.add_parser("delete"); x.add_argument("zone"); x.add_argument("id_or_pattern")
+
+    s = add("tail", cmd_tail, help="stream a worker's live logs")
+    s.add_argument("worker"); s.add_argument("--json", action="store_true"); s.add_argument("--seconds", type=int, help="stop after N seconds")
+
     add("self-uninstall", cmd_uninstall, help="remove cfm, saved accounts and PATH entry")
     return p
 
 
 def main():
     a = build_parser().parse_args()
+    if getattr(a, "account", None) is None:  # `cfm -a X cmd` and `cfm cmd -a X` both work
+        a.account = a.account_global or os.environ.get("CFM_ACCOUNT")
     try:
         a.fn(a)
     except CfError as e:
         die(str(e))
     except KeyboardInterrupt:
         sys.exit(130)
+    except OSError as e:
+        die(f"{type(e).__name__}: {e}")
 
 
 if __name__ == "__main__":
