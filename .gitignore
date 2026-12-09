@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+loc
+d.bin
+.cf-token
+accounts.json
+.env
+*.secrets
