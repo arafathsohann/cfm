@@ -42,17 +42,19 @@ cfm kv list -a other-acct
 |---|---|
 | `accounts add\|list\|use\|remove\|check` | Manage saved accounts |
 | `whoami` | Verify the current account and token |
-| `deploy [--dry-run] [--env X] [-c file]` | Deploy a Worker from `wrangler.toml` |
+| `deploy [--dry-run] [--env X] [-c file] [--no-assets]` | Deploy a Worker from `wrangler.toml` (multi-file modules, static assets, Firebase service account) |
 | `workers list\|delete` | List or delete Workers |
 | `secret put\|list\|delete <worker> <key>` | Worker secrets (value read hidden) |
 | `kv list\|create\|keys\|get\|put\|delete` | KV namespaces and values |
-| `r2 list\|create\|delete` | R2 buckets |
-| `dns zones\|list\|add\|delete` | Zones and DNS records |
+| `r2 list\|create\|delete\|upload\|abort` | R2 buckets; `upload` is a resumable multipart upload (run `accounts r2 <alias>` once to save R2 S3 keys) |
+| `dns zones\|list\|add\|delete\|purge` | Zones, DNS records and cache purge (`add --update` changes an existing record) |
 | `domain <hostname> <worker>` | Attach a custom domain to a Worker |
 | `self-uninstall` | Remove cfm, saved accounts and the `PATH` entry |
 
 `deploy` reads `name`, `main`, `compatibility_date`, `compatibility_flags`, `[vars]`, `kv_namespaces`,
-`r2_buckets`, `d1_databases`, `services` and `[triggers] crons`. Existing Worker secrets are kept on redeploy.
+`r2_buckets`, `d1_databases`, `services`, `[assets]` and `[triggers] crons`. Relative JS imports are followed and
+uploaded as modules. A `*firebase-adminsdk*.json` next to `wrangler.toml` is injected as `FIREBASE_*` bindings.
+Existing Worker secrets are kept on redeploy, and `--dry-run` redacts secrets and password-like vars.
 `dns add` refuses to overwrite an existing record that points somewhere else.
 
 ## How tokens are stored
@@ -66,9 +68,8 @@ cfm kv list -a other-acct
 
 ## Limitations
 
-- Single-file ES module Workers only (no multi-file bundling).
-- Static assets (`./public`) are not uploaded.
-- No R2 multipart upload; D1 and other bindings beyond those listed are not handled.
+- ES modules only: relative JS imports are followed, but npm packages and non-JS imports are not bundled.
+- Bindings other than vars, KV, R2, D1, services, assets and Firebase are not handled.
 - Windows only (DPAPI).
 
 ## License
