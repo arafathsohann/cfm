@@ -47,14 +47,15 @@ folder from silently landing in the wrong account.
 | `workers list\|info\|deployments\|rollback\|delete` | Inspect, roll back or delete Workers |
 | `tail <worker> [--json] [--seconds N]` | Stream live logs |
 | `secret put\|bulk\|list\|delete` | Worker secrets (`put --stdin` for scripts, `bulk` from `.json` / `KEY=VALUE`) |
-| `kv list\|create\|delete-ns\|keys\|get\|put\|delete\|bulk-put\|bulk-delete` | KV namespaces and values (paginated, `put --ttl`) |
+| `kv list\|create\|delete-ns\|keys\|get\|put\|delete\|bulk-put\|bulk-delete` | KV namespaces and values (paginated, `put --ttl`, `put --stdin`) |
 | `d1 list\|create\|info\|delete\|query` | D1 databases and SQL |
 | `r2 list\|create [--public]\|public\|delete` | R2 buckets and the `r2.dev` public URL |
 | `r2 ls\|get\|put\|rm` | R2 objects with your normal token (`put` takes a file or a directory) |
 | `r2 upload\|abort` | Resumable multipart upload for big files |
-| `dns zones\|list\|add\|delete\|purge` | Zones, DNS records and cache purge (`add --update` changes an existing record) |
+| `dns zones\|add-zone\|list\|add\|delete\|purge` | Zones, DNS records and cache purge (`add --update` changes an existing record) |
 | `domain <hostname> <worker>` / `domains list\|remove` | Worker custom domains |
 | `routes list\|add\|delete <zone>` | Worker routes |
+| `redirects list\|media-set` | Zone-level media Redirect Rules (`media-set --dry-run` previews) |
 | `self-uninstall` | Remove cfm, saved accounts and the `PATH` entry |
 
 Destructive commands ask you to type the name to confirm; add `-y` to skip the prompt in scripts.

@@ -8,7 +8,7 @@ from ctypes import wintypes
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.3.1"
 API = "https://api.cloudflare.com/client/v4"
 ENTROPY = b"cfm.store.v1"
 HERE = Path(__file__).resolve().parent
@@ -655,7 +655,7 @@ def cmd_kv(a):
     elif a.sub == "get":
         sys.stdout.buffer.write(api(acc, "GET", f"{base}/{a.ns}/values/{q(a.key)}", raw=True))
     elif a.sub == "put":
-        val = Path(a.file).read_bytes() if a.file else a.value.encode("utf-8")
+        val = sys.stdin.buffer.read() if a.stdin else (Path(a.file).read_bytes() if a.file else a.value.encode("utf-8"))
         api(acc, "PUT", f"{base}/{a.ns}/values/{q(a.key)}", data=val, ctype="application/octet-stream",
             query={"expiration_ttl": a.ttl} if a.ttl else None)
         print("stored")
@@ -942,6 +942,15 @@ def cmd_dns(a):
         for z in api_all(acc, "/zones", {"account.id": aid(acc)}, per_page=50):
             print(f"{z['id']}  {z['name']}  {z['status']}")
         return
+    if a.sub == "add-zone":
+        name = a.domain.strip().lower().rstrip(".")
+        found = api(acc, "GET", "/zones", query={"name": name, "account.id": aid(acc)})
+        z = found[0] if found else api(acc, "POST", "/zones", body={
+            "name": name, "account": {"id": aid(acc)}, "type": "full"})
+        print(f"{'already exists' if found else 'created'}: {z['id']}  {z['name']}  {z['status']}")
+        for ns in z.get("name_servers") or []:
+            print(f"nameserver: {ns}")
+        return
     zid, _zone = find_zone(acc, a.zone)
     base = f"/zones/{zid}/dns_records"
     if a.sub == "list":
@@ -1014,6 +1023,93 @@ def cmd_routes(a):
             die(f"no route {a.id_or_pattern!r} in this zone")
         api(acc, "DELETE", f"{base}/{hit['id']}")
         print("deleted")
+
+
+# ---------- Single Redirects (zone dynamic redirect phase) ----------
+
+REDIRECT_PHASE = "http_request_dynamic_redirect"
+MEDIA_PREFIXES = ("live", "movie", "movies", "vod", "series")
+
+
+def redirect_entrypoint(acc, zid):
+    path = f"/zones/{zid}/rulesets/phases/{REDIRECT_PHASE}/entrypoint"
+    try:
+        return api(acc, "GET", path)
+    except CfError as e:
+        if "HTTP 404" in str(e):
+            return None
+        raise
+
+
+def media_redirect_rule(hostname, origin, status=302):
+    host = hostname.strip().lower().rstrip(".")
+    parsed = urllib.parse.urlsplit(origin.strip())
+    if not host or not re.fullmatch(r"[a-z0-9.-]+", host):
+        raise CfError("hostname must be a DNS hostname")
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+        raise CfError("origin must be an http:// or https:// URL without credentials")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise CfError("origin must be a base URL without a path, query, or fragment")
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise CfError(f"invalid origin port: {e}") from e
+    authority = parsed.hostname.lower()
+    if ":" in authority:
+        authority = f"[{authority}]"
+    base = f"{parsed.scheme}://{authority}" + (f":{port}" if port else "")
+    path_match = " or ".join(
+        f'starts_with(http.request.uri.path, "/{prefix}/")' for prefix in MEDIA_PREFIXES
+    )
+    return {
+        "ref": "cfm_media_" + host.replace(".", "_"),
+        "description": f"cfm media redirect for {host}",
+        "expression": f'(http.host eq "{host}" and ({path_match}))',
+        "action": "redirect",
+        "action_parameters": {
+            "from_value": {
+                "target_url": {"expression": f"concat({json.dumps(base)}, http.request.uri.path)"},
+                "status_code": status,
+                "preserve_query_string": True,
+            }
+        },
+        "enabled": True,
+    }
+
+
+def cmd_redirects(a):
+    _, acc = get_account(a.account)
+    zid, zone = find_zone(acc, a.zone)
+    entry = redirect_entrypoint(acc, zid)
+    if a.sub == "list":
+        for r in (entry or {}).get("rules", []):
+            print(f"{r['id']}  {r.get('ref', ''):40} enabled={r.get('enabled', True)}  {r.get('description', '')}")
+        return
+
+    host = a.hostname.strip().lower().rstrip(".")
+    if host != zone and not host.endswith("." + zone):
+        die(f"hostname '{host}' is outside zone '{zone}'")
+    rule = media_redirect_rule(host, a.origin, a.status)
+    existing = next((r for r in (entry or {}).get("rules", []) if r.get("ref") == rule["ref"]), None)
+    if existing and all(existing.get(k) == rule[k] for k in ("expression", "action", "action_parameters", "enabled")):
+        print("already exists, unchanged")
+        return
+    operation = "update" if existing else "create"
+    if a.dry_run:
+        print(json.dumps({"operation": operation, "zone": zone, "hostname": host, "rule": rule}, indent=2))
+        print("(dry run; nothing sent)")
+        return
+    if entry:
+        base_path = f"/zones/{zid}/rulesets/{entry['id']}/rules"
+        if existing:
+            api(acc, "PATCH", f"{base_path}/{existing['id']}", body=rule)
+        else:
+            api(acc, "POST", base_path, body=rule)
+    else:
+        api(acc, "POST", f"/zones/{zid}/rulesets", body={
+            "name": "Redirect rules ruleset", "kind": "zone", "phase": REDIRECT_PHASE, "rules": [rule],
+        })
+    print(f"{operation}d media redirect for {host}")
 
 
 # ---------- tail (live logs over a websocket) ----------
@@ -1209,7 +1305,7 @@ def build_parser():
     x = leaf(ss, "delete-ns"); x.add_argument("ns")
     x = ss.add_parser("keys"); x.add_argument("ns"); x.add_argument("--prefix")
     x = ss.add_parser("get"); x.add_argument("ns"); x.add_argument("key")
-    x = ss.add_parser("put"); x.add_argument("ns"); x.add_argument("key"); x.add_argument("value", nargs="?", default=""); x.add_argument("--file"); x.add_argument("--ttl", type=int, help="expire after N seconds")
+    x = ss.add_parser("put"); x.add_argument("ns"); x.add_argument("key"); x.add_argument("value", nargs="?", default=""); x.add_argument("--file"); x.add_argument("--stdin", action="store_true", help="read raw value bytes from standard input"); x.add_argument("--ttl", type=int, help="expire after N seconds")
     x = ss.add_parser("delete"); x.add_argument("ns"); x.add_argument("key")
     x = ss.add_parser("bulk-put"); x.add_argument("ns"); x.add_argument("file", help='JSON list of {"key","value"} or an object')
     x = leaf(ss, "bulk-delete"); x.add_argument("ns"); x.add_argument("file", help="JSON list of keys")
@@ -1240,6 +1336,7 @@ def build_parser():
     s = add("dns", cmd_dns, help="zones, DNS records and cache purge")
     ss = sub(s)
     ss.add_parser("zones")
+    x = ss.add_parser("add-zone", help="add a domain to the account and print its nameservers"); x.add_argument("domain")
     x = ss.add_parser("list"); x.add_argument("zone")
     x = ss.add_parser("add"); x.add_argument("zone"); x.add_argument("name"); x.add_argument("content")
     x.add_argument("--type", default="A"); x.add_argument("--proxied", action="store_true"); x.add_argument("--comment")
@@ -1260,6 +1357,14 @@ def build_parser():
     x = ss.add_parser("list"); x.add_argument("zone")
     x = ss.add_parser("add"); x.add_argument("zone"); x.add_argument("pattern"); x.add_argument("worker")
     x = ss.add_parser("delete"); x.add_argument("zone"); x.add_argument("id_or_pattern")
+
+    s = add("redirects", cmd_redirects, help="list or set zone-level media Redirect Rules")
+    ss = sub(s)
+    x = ss.add_parser("list"); x.add_argument("zone")
+    x = ss.add_parser("media-set", help="create or update a media redirect without replacing other rules")
+    x.add_argument("zone"); x.add_argument("hostname"); x.add_argument("origin")
+    x.add_argument("--status", type=int, choices=(302, 307), default=302)
+    x.add_argument("--dry-run", action="store_true")
 
     s = add("tail", cmd_tail, help="stream a worker's live logs")
     s.add_argument("worker"); s.add_argument("--json", action="store_true"); s.add_argument("--seconds", type=int, help="stop after N seconds")
