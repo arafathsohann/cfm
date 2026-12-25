@@ -5,10 +5,10 @@ import urllib.error, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from ctypes import wintypes
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 API = "https://api.cloudflare.com/client/v4"
 ENTROPY = b"cfm.store.v1"
 HERE = Path(__file__).resolve().parent
@@ -117,7 +117,11 @@ def get_account(alias):
 
 def api(acc, method, path, body=None, data=None, ctype=None, query=None, raw=False, full=False):
     url = API + path + ("?" + urllib.parse.urlencode(query) if query else "")
-    headers = {"Authorization": "Bearer " + acc["token"], "User-Agent": "cfm/" + VERSION}
+    headers = {"User-Agent": "cfm/" + VERSION}
+    if acc.get("global_key"):  # only while minting a token; a global key is never saved
+        headers.update({"X-Auth-Email": acc["email"], "X-Auth-Key": acc["global_key"]})
+    else:
+        headers["Authorization"] = "Bearer " + acc["token"]
     payload = data
     if body is not None:
         payload = json.dumps(body).encode("utf-8")
@@ -201,8 +205,91 @@ def verify_token(token, account_id):
     return False
 
 
+def read_global_key(a):
+    """Return (email, key) from --key-file / --key-stdin (email line, then key line) or hidden prompts."""
+    if a.key_file or a.key_stdin:
+        text = Path(a.key_file).read_text(encoding="utf-8-sig") if a.key_file else sys.stdin.read()
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        email = a.email or (lines.pop(0) if len(lines) == 2 else None)
+        if len(lines) != 1 or not email or "@" not in email:
+            die("expected the account email on line 1 and the Global API Key on line 2 (or only the key with --email)")
+        return email, lines[0]
+    return (a.email or input("Cloudflare login email: ").strip(),
+            getpass.getpass("Global API Key (input hidden): ").strip())
+
+
+def full_access_policies(groups, account_id, user_id):
+    """Every permission group the API offers, limited to one account, its zones and this user."""
+    root = "com.cloudflare.api"
+    scopes = (
+        (f"{root}.account", {f"{root}.account.{account_id}": "*"}),
+        (f"{root}.account.zone", {f"{root}.account.{account_id}": {f"{root}.account.zone.*": "*"}}),
+        (f"{root}.user", {f"{root}.user.{user_id}": "*"}),
+    )
+    policies = []
+    for scope, resources in scopes:
+        ids = [{"id": g["id"]} for g in groups if scope in g.get("scopes", [])]
+        if ids:
+            policies.append({"effect": "allow", "resources": resources, "permission_groups": ids})
+    return policies
+
+
+def mint_account(a, st):
+    if a.alias in st["accounts"] and not a.force:
+        die(f"'{a.alias}' exists; use --force to overwrite")
+    if a.expires_days is not None and a.expires_days < 1:
+        die("--expires-days must be at least 1")
+    email, key = read_global_key(a)
+    _secrets.append(key)
+    auth = {"email": email, "global_key": key}
+    user_id = api(auth, "GET", "/user")["id"]
+    accounts = api_all(auth, "/accounts", per_page=50)
+    if a.account_id:
+        accounts = [x for x in accounts if x["id"] == a.account_id]
+    if len(accounts) != 1:
+        if a.account_id or not accounts:
+            die("this login cannot access that account" if a.account_id else "this login has no accounts")
+        die("this login has several accounts; pick one with --account-id:\n" +
+            "\n".join(f"  {x['id']}  {x['name']}" for x in accounts))
+    account_id = accounts[0]["id"]
+    policies = full_access_policies(api(auth, "GET", "/user/tokens/permission_groups"), account_id, user_id)
+    if not policies:
+        die("Cloudflare returned no permission groups")
+    body = {"name": a.token_name, "policies": policies}
+    if a.expires_days:
+        body["expires_on"] = (datetime.now(timezone.utc) + timedelta(days=a.expires_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    count = sum(len(p["permission_groups"]) for p in policies)
+    if a.dry_run:
+        print(f"would create token '{a.token_name}' with {count} permissions on account {account_id}")
+        print("(dry run; nothing created)")
+        return
+    made = api(auth, "POST", "/user/tokens", body=body)
+    _secrets.append(made["value"])
+    try:
+        for attempt in range(4):  # a new token can take a moment to become valid
+            if verify_token(made["value"], account_id):
+                break
+            time.sleep(attempt + 1)
+        else:
+            raise CfError("new token failed verification")
+        st["accounts"][a.alias] = {"id": account_id, "token": made["value"]}
+        st["default"] = st["default"] or a.alias
+        save_store(st)
+    except BaseException:  # never leave a live full-access token behind that nobody holds
+        try:
+            api(auth, "DELETE", f"/user/tokens/{made['id']}")
+            print("not saved; the new token was deleted again", file=sys.stderr)
+        except CfError:
+            print(f"not saved; delete token {made['id']} in the Cloudflare dashboard", file=sys.stderr)
+        raise
+    print(f"created token '{a.token_name}' ({made['id']}) with {count} permissions on account {account_id}")
+    print(f"saved '{a.alias}' (encrypted)" + (" and set as default" if st["default"] == a.alias else ""))
+
+
 def cmd_accounts(a):
     st = load_store()
+    if a.sub == "mint":
+        return mint_account(a, st)
     if a.sub == "add":
         alias = a.alias
         if alias in st["accounts"] and not a.force:
@@ -1268,6 +1355,14 @@ def build_parser():
     ss = sub(s)
     x = ss.add_parser("add"); x.add_argument("alias"); x.add_argument("--account-id"); x.add_argument("--force", action="store_true")
     x.add_argument("--token-stdin", action="store_true", help="read the token from stdin (e.g. `cfm accounts add x --account-id ID --token-stdin < token.txt`)")
+    x = ss.add_parser("mint", help="create a full-access API token from a Global API Key and save it")
+    x.add_argument("alias"); x.add_argument("--account-id", help="needed only if the login has several accounts")
+    x.add_argument("--email", help="Cloudflare login email")
+    g = x.add_mutually_exclusive_group()
+    g.add_argument("--key-file", help="file with the email on line 1 and the Global API Key on line 2")
+    g.add_argument("--key-stdin", action="store_true", help="read the same two lines from stdin")
+    x.add_argument("--token-name", default="cfm-full-access"); x.add_argument("--expires-days", type=int, help="expire the token after N days")
+    x.add_argument("--force", action="store_true", help="overwrite an existing alias"); x.add_argument("--dry-run", action="store_true")
     ss.add_parser("list")
     x = ss.add_parser("use"); x.add_argument("alias")
     x = ss.add_parser("remove"); x.add_argument("alias")

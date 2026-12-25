@@ -25,6 +25,71 @@ class Store(unittest.TestCase):
             self.assertEqual(cfm.redact("auth tok123 failed"), "auth [redacted] failed")
 
 
+class Mint(unittest.TestCase):
+    GROUPS = [{"id": "a1", "scopes": ["com.cloudflare.api.account"]}, {"id": "z1", "scopes": ["com.cloudflare.api.account.zone"]},
+              {"id": "u1", "scopes": ["com.cloudflare.api.user"]}, {"id": "x1", "scopes": ["com.cloudflare.edge.r2.bucket"]}]
+
+    def run_mint(self, verified=True, accounts=("A",), store=None, save_error=None, **kw):
+        calls = []
+
+        def api(acc, method, path, body=None, **_):
+            calls.append((method, path, body))
+            self.assertEqual(acc, {"email": "me@example.com", "global_key": "gkey"})
+            return {"/user": {"id": "U"}, "/user/tokens/permission_groups": self.GROUPS,
+                    "/user/tokens": {"id": "T", "value": "newtok"}}.get(path)
+
+        args = Args(**{"alias": "x", "force": False, "account_id": None, "email": None, "key_file": None, "key_stdin": True,
+                       "token_name": "n", "expires_days": None, "dry_run": False, **kw})
+        store = store or {"default": None, "accounts": {}}
+        out, err = io.StringIO(), io.StringIO()
+        error = None
+        with mock.patch.object(cfm, "api", api), mock.patch.object(cfm, "_secrets", []), \
+                mock.patch.object(cfm, "api_all", return_value=[{"id": i, "name": i} for i in accounts]), \
+                mock.patch.object(cfm, "verify_token", return_value=verified), mock.patch.object(cfm.time, "sleep"), \
+                mock.patch.object(cfm, "save_store", side_effect=save_error) as save, \
+                mock.patch.object(sys, "stdin", io.StringIO("me@example.com\ngkey\n")), \
+                mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            try:
+                cfm.mint_account(args, store)
+            except (cfm.CfError, OSError, SystemExit) as e:
+                error = e
+        self.assertNotIn("newtok", out.getvalue() + err.getvalue())
+        self.assertNotIn("gkey", out.getvalue() + err.getvalue())
+        return store, [c[:2] for c in calls], calls, save, error
+
+    def test_creates_and_saves_only_the_token(self):
+        store, _, calls, save, error = self.run_mint()
+        self.assertIsNone(error)
+        self.assertEqual(store, {"default": "x", "accounts": {"x": {"id": "A", "token": "newtok"}}})
+        save.assert_called_once()
+        policies = next(b for m, _, b in calls if m == "POST")["policies"]
+        self.assertEqual([p["permission_groups"] for p in policies], [[{"id": "a1"}], [{"id": "z1"}], [{"id": "u1"}]])
+        self.assertEqual(policies[1]["resources"], {"com.cloudflare.api.account.A": {"com.cloudflare.api.account.zone.*": "*"}})
+
+    def test_token_is_deleted_when_not_saved(self):
+        for kw in ({"verified": False}, {"save_error": OSError("disk full")}):
+            _, made, _, _, error = self.run_mint(**kw)
+            self.assertIsNotNone(error)
+            self.assertIn(("DELETE", "/user/tokens/T"), made)
+
+    def test_nothing_is_created_when_refused(self):
+        existing = {"default": "x", "accounts": {"x": {"id": "A", "token": "old"}}}
+        for kw in ({"dry_run": True}, {"accounts": ("A", "B")}, {"account_id": "Z"}, {"store": existing}, {"expires_days": 0}):
+            _, made, _, save, _ = self.run_mint(**kw)
+            self.assertNotIn(("POST", "/user/tokens"), made)
+            save.assert_not_called()
+
+    def test_api_auth_headers(self):
+        for acc, want, absent in (({"email": "e@x", "global_key": "k"}, {"X-auth-email": "e@x", "X-auth-key": "k"}, "Authorization"),
+                                  ({"token": "t"}, {"Authorization": "Bearer t"}, "X-auth-key")):
+            with mock.patch.object(cfm.urllib.request, "urlopen") as urlopen:
+                urlopen.return_value.__enter__.return_value.read.return_value = b'{"success": true, "result": {}}'
+                cfm.api(acc, "GET", "/user")
+                headers = urlopen.call_args[0][0].headers
+            self.assertEqual({k: headers[k] for k in want}, want)
+            self.assertNotIn(absent, headers)
+
+
 class SigV4(unittest.TestCase):
     def test_signing_key_matches_aws_documented_vector(self):
         key = cfm.sigv4_key("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "20150830", "us-east-1", "iam")

@@ -37,11 +37,26 @@ Pick an account with `-a <alias>` (before or after the command) or the `CFM_ACCO
 deploy if the account you chose does not match it (`--force-account` overrides). This stops a copied worker
 folder from silently landing in the wrong account.
 
+## Create a token from a Global API Key
+
+```powershell
+cfm accounts mint myacct                          # asks for the login email and the key (hidden)
+cfm accounts mint myacct --key-file key.txt       # line 1: email, line 2: Global API Key
+cfm accounts mint myacct --expires-days 90 --dry-run
+```
+
+This creates a token with every account, zone and user permission Cloudflare offers, limited to one account,
+then verifies and saves it. The Global API Key is never saved and the token is never printed. If verification or
+saving fails, the new token is deleted again. Pass `--account-id` if the login has several accounts.
+A full-access token can do nearly anything in the account, including creating more tokens. Prefer a scoped token
+with `accounts add` when you need less. Delete the key file when you are done with it.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `accounts add\|list\|use\|remove\|check\|r2` | Manage saved accounts (`r2` saves S3 keys, only needed for multipart upload) |
+| `accounts mint <alias>` | Create a full-access API token from a Global API Key and save it |
 | `whoami` | Verify the current account and token |
 | `deploy [--dry-run] [--env X] [-c file] [--no-assets] [--force-account]` | Deploy a Worker from `wrangler.toml` |
 | `workers list\|info\|deployments\|rollback\|delete` | Inspect, roll back or delete Workers |
