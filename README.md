@@ -22,6 +22,15 @@ It works in cmd, PowerShell and **Git Bash** (an extensionless `cfm` launcher is
 in Git Bash it runs through `winpty` when available so the hidden token prompt works).
 Without a console (scripts, CI): `cfm accounts add <alias> --account-id <id> --token-stdin < token.txt`.
 
+## Claude Code skill
+
+`skill/cfm/SKILL.md` teaches Claude Code how to use cfm. After installing the CLI, copy it into your skills folder:
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.claude\skills\cfm" | Out-Null
+Copy-Item .\skill\cfm\SKILL.md "$HOME\.claude\skills\cfm\"
+```
+
 ## Quick start
 
 ```powershell
