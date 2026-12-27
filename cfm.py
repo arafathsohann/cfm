@@ -8,7 +8,7 @@ from ctypes import wintypes
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 API = "https://api.cloudflare.com/client/v4"
 ENTROPY = b"cfm.store.v1"
 HERE = Path(__file__).resolve().parent
@@ -490,6 +490,18 @@ def collect_es_modules(main_path):
     return modules
 
 
+_CTYPES = {".html": "text/html", ".htm": "text/html", ".css": "text/css", ".js": "application/javascript",
+           ".mjs": "application/javascript", ".json": "application/json", ".xml": "application/xml",
+           ".txt": "text/plain", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg",
+           ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".avif": "image/avif",
+           ".ico": "image/x-icon", ".woff": "font/woff", ".woff2": "font/woff2", ".wasm": "application/wasm",
+           ".webmanifest": "application/manifest+json", ".pdf": "application/pdf", ".mp4": "video/mp4"}
+
+
+def content_type(name):
+    return _CTYPES.get(Path(name).suffix.lower()) or mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+
 def collect_assets(assets_dir):
     out = {}
     for p in sorted(assets_dir.rglob("*")):
@@ -499,7 +511,7 @@ def collect_assets(assets_dir):
                 "hash": hashlib.sha256(content).hexdigest()[:32],
                 "size": len(content),
                 "bytes": content,
-                "ctype": mimetypes.guess_type(p.name)[0] or "application/octet-stream",
+                "ctype": content_type(p.name),
             }
     return out
 
@@ -644,6 +656,12 @@ def cmd_deploy(a):
         if b["type"] == "secret_text":
             _secrets.append(b["text"])
     print(f"deploying '{name}' to account '{alias}'")
+    try:
+        if pages_project(acc, name):
+            print(f"warning: a Pages project named '{name}' also exists. This deploys a separate Worker; "
+                  "to publish to Pages use 'cfm pages deploy'", file=sys.stderr)
+    except CfError:
+        pass  # token without Pages permission
     if assets:
         meta["assets"] = {"jwt": upload_assets(acc, name, assets)}
         if assets_conf:
@@ -668,6 +686,277 @@ def cmd_deploy(a):
         except (CfError, KeyError, TypeError):
             pass
     print("deployed")
+
+
+# ---------- BLAKE3 (Pages identifies files by it; the stdlib has none) ----------
+
+_B3_IV = (0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19)
+_B3_PERM = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
+_B3_MIX = ((0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15),
+           (0, 5, 10, 15), (1, 6, 11, 12), (2, 7, 8, 13), (3, 4, 9, 14))
+
+
+def _b3_compress(cv, m, counter, length, flags):
+    v = [*cv, *_B3_IV[:4], counter & 0xFFFFFFFF, counter >> 32, length, flags]
+    for _ in range(7):
+        for i, (a, b, c, d) in enumerate(_B3_MIX):
+            for x, r1, r2 in ((m[2 * i], 16, 12), (m[2 * i + 1], 8, 7)):
+                v[a] = (v[a] + v[b] + x) & 0xFFFFFFFF
+                t = v[d] ^ v[a]
+                v[d] = ((t >> r1) | (t << (32 - r1))) & 0xFFFFFFFF
+                v[c] = (v[c] + v[d]) & 0xFFFFFFFF
+                t = v[b] ^ v[c]
+                v[b] = ((t >> r2) | (t << (32 - r2))) & 0xFFFFFFFF
+        m = [m[p] for p in _B3_PERM]
+    return [v[i] ^ v[i + 8] for i in range(8)]
+
+
+def _b3_words(block):
+    block = bytes(block).ljust(64, b"\0")
+    return [int.from_bytes(block[i:i + 4], "little") for i in range(0, 64, 4)]
+
+
+def _b3_node(data, chunk):
+    """Inputs of the final compression for this subtree: (cv, words, counter, length, flags)."""
+    if len(data) <= 1024:
+        cv, flags = _B3_IV, 1  # CHUNK_START
+        last = max(0, (len(data) - 1) // 64)
+        for i in range(last):
+            cv = _b3_compress(cv, _b3_words(data[64 * i:64 * i + 64]), chunk, 64, flags)
+            flags = 0
+        tail = data[64 * last:]
+        return cv, _b3_words(tail), chunk, len(tail), flags | 2  # CHUNK_END
+    left = 1 << (((len(data) - 1) // 1024).bit_length() - 1)
+    words = (_b3_compress(*_b3_node(data[:left * 1024], chunk))
+             + _b3_compress(*_b3_node(data[left * 1024:], chunk + left)))
+    return _B3_IV, words, 0, 64, 4  # PARENT
+
+
+def blake3_hex(data):
+    cv, words, _, length, flags = _b3_node(memoryview(data), 0)
+    return b"".join(w.to_bytes(4, "little") for w in _b3_compress(cv, words, 0, length, flags | 8)).hex()
+
+
+# ---------- Pages (Direct Upload) ----------
+
+PAGES_SKIP = {"_worker.js", "_redirects", "_headers", "_routes.json"}
+PAGES_SKIP_DIRS = {"node_modules", ".git", ".wrangler", "functions"}
+PAGES_MAX_FILE = 25 * 1024 * 1024
+PAGES_BUCKET_BYTES, PAGES_BUCKET_FILES = 30 * 1024 * 1024, 1000
+
+
+def pages_hash(content, name):
+    """Same key wrangler computes: blake3(base64(content) + extension)."""
+    return blake3_hex(base64.b64encode(content) + Path(name).suffix[1:].encode("utf-8"))[:32]
+
+
+def collect_pages(root):
+    files = {}
+    for p in sorted(root.rglob("*")):
+        rel = p.relative_to(root)
+        if (not p.is_file() or rel.as_posix() in PAGES_SKIP or p.name == ".DS_Store"
+                or PAGES_SKIP_DIRS.intersection(rel.parts[:-1])):
+            continue
+        if p.stat().st_size > PAGES_MAX_FILE:
+            die(f"{p} is over 25 MiB, the Pages limit per file")
+        files["/" + rel.as_posix()] = {"path": p, "size": p.stat().st_size,
+                                       "hash": pages_hash(p.read_bytes(), p.name), "ctype": content_type(p.name)}
+    if not files:
+        die(f"no files to deploy in {root}")
+    if len(files) > 20000:
+        die("more than 20,000 files, the Pages limit")
+    return files
+
+
+def pages_base(acc):
+    return f"/accounts/{aid(acc)}/pages/projects"
+
+
+def pages_all(acc, path, query=None):
+    """Pages list endpoints reject large per_page values, so keep the server's page size."""
+    out, page = [], 1
+    while True:
+        j = api(acc, "GET", path, query={**(query or {}), "page": page}, full=True)
+        batch = j.get("result") or []
+        out += batch
+        total = (j.get("result_info") or {}).get("total_pages") or 1
+        if page >= total or not batch:
+            return out
+        page += 1
+
+
+def pages_project(acc, name):
+    """-> the project, or None when it does not exist."""
+    try:
+        return api(acc, "GET", f"{pages_base(acc)}/{name}")
+    except CfError as e:
+        if "HTTP 404" in str(e):
+            return None
+        raise
+
+
+def pages_upload(acc, project, files):
+    token = api(acc, "GET", f"{pages_base(acc)}/{project}/upload-token")["jwt"]
+    _secrets.append(token)
+    up = {"token": token, "id": acc["id"]}
+    by_hash = {f["hash"]: f for f in files.values()}
+    missing = api(up, "POST", "/pages/assets/check-missing", body={"hashes": list(by_hash)}) or []
+    print(f"  {len(files)} file(s), {len(missing)} to upload")
+    buckets, size = [[]], 0
+    for h in missing:
+        if buckets[-1] and (size + by_hash[h]["size"] > PAGES_BUCKET_BYTES or len(buckets[-1]) >= PAGES_BUCKET_FILES):
+            buckets.append([])
+            size = 0
+        buckets[-1].append(h)
+        size += by_hash[h]["size"]
+    for i, bucket in enumerate((b for b in buckets if b), 1):
+        api(up, "POST", "/pages/assets/upload", body=[
+            {"key": h, "value": base64.b64encode(by_hash[h]["path"].read_bytes()).decode(),
+             "metadata": {"contentType": by_hash[h]["ctype"]}, "base64": True} for h in bucket])
+        print(f"  uploaded batch {i}/{len(buckets)}")
+    api(up, "POST", "/pages/assets/upsert-hashes", body={"hashes": list(by_hash)})
+
+
+def pages_deploy(a):
+    cfg, cfg_path = {}, None
+    if a.config or not a.directory:
+        cfg_path = Path(a.config or "wrangler.toml").resolve()
+        if not cfg_path.is_file():
+            die(f"{cfg_path} not found; give a directory: cfm pages deploy <dir> --project <name>")
+        cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    output = a.directory or (cfg.get("pages_build_output_dir") and cfg_path.parent / cfg["pages_build_output_dir"])
+    if not output:
+        die("no directory given and no pages_build_output_dir in the toml")
+    root = Path(output).resolve()
+    if not root.is_dir():
+        die(f"directory not found: {root}")
+    project = a.project or cfg.get("name")
+    if not project:
+        die("pass --project <name>")
+    if (root / "_worker.js").exists() or any((d / "functions").is_dir() for d in (root, root.parent)):
+        if not a.static_only:
+            die("this site has Pages Functions (_worker.js or functions/), which cfm cannot build; "
+                "use wrangler, or pass --static-only to publish without them")
+    files = collect_pages(root)
+    extras = [n for n in ("_headers", "_redirects") if (root / n).is_file()]
+    if a.dry_run and not load_store()["accounts"]:
+        alias, acc, problem = None, None, None
+    else:
+        alias, acc, problem = pick_deploy_account(a, cfg)
+    if a.dry_run:
+        for path, f in files.items():
+            print(f"  {f['size']:>10,}  {path}")
+        print(f"project: {project}\nbranch: {a.branch or '(production branch)'}\nconfig files: {', '.join(extras) or 'none'}")
+        print(f"target account: {alias or '(not resolved)'}")
+        if problem:
+            print(f"WARNING: {redact(problem)}")
+        print("(dry run; nothing sent)")
+        return
+    if problem:
+        die(problem)
+    info = pages_project(acc, project)
+    if not info:
+        if not a.create:
+            die(f"no Pages project '{project}' in account '{alias}' (see: cfm pages list; or pass --create)")
+        info = api(acc, "POST", pages_base(acc), body={"name": project, "production_branch": a.branch or "main"})
+        print(f"created Pages project '{project}'")
+    branch = a.branch or info.get("production_branch") or "main"
+    kind = "production" if branch == info.get("production_branch") else "preview"
+    print(f"deploying '{project}' ({kind}, branch {branch}) to account '{alias}'")
+    pages_upload(acc, project, files)
+    parts = [("manifest", None, "application/json", json.dumps({p: f["hash"] for p, f in files.items()})),
+             ("branch", None, "text/plain", branch)]
+    if a.message:
+        parts.append(("commit_message", None, "text/plain", a.message))
+    parts += [(n, n, "text/plain", (root / n).read_bytes()) for n in extras]
+    body, ctype = multipart(parts)
+    d = api(acc, "POST", f"{pages_base(acc)}/{project}/deployments", data=body, ctype=ctype)
+    print(f"deployed {d.get('id', '')[:8]}: {d.get('url')}")
+    if kind == "production":
+        hosts = info.get("domains") or [info.get("subdomain")]
+        print("live: " + ", ".join(f"https://{h}" for h in hosts if h))
+
+
+def pages_domain_add(acc, info, hostname):
+    project = info["name"]
+    base = f"{pages_base(acc)}/{project}/domains"
+    if any(d["name"] == hostname for d in api(acc, "GET", base) or []):
+        print(f"{hostname} is already attached")
+    else:
+        api(acc, "POST", base, body={"name": hostname})
+        print(f"attached {hostname} to Pages project '{project}'")
+    target = info["subdomain"]
+    zone = lookup_zone(acc, hostname)
+    if not zone:
+        print(f"zone is not in this account: create a CNAME {hostname} -> {target} at your DNS host")
+        return
+    records = f"/zones/{zone[0]}/dns_records"
+    existing = [r for r in api(acc, "GET", records, query={"name": hostname}) or []
+                if r["type"] in ("A", "AAAA", "CNAME")]
+    if not existing:
+        api(acc, "POST", records, body={"type": "CNAME", "name": hostname, "content": target, "proxied": True, "ttl": 1})
+        print(f"created DNS record {hostname} -> {target}")
+    elif all(r["type"] == "CNAME" and r["content"] == target for r in existing):
+        print("DNS record already correct")
+    else:
+        print(f"DNS not changed: {hostname} points to {', '.join(r['content'] for r in existing)}; "
+              f"it must be a CNAME to {target} (cfm dns add ... --update)")
+
+
+def cmd_pages(a):
+    if a.sub == "deploy":
+        return pages_deploy(a)
+    _, acc = get_account(a.account)
+    base = pages_base(acc)
+    if a.sub == "list":
+        for p in pages_all(acc, base):
+            print(f"{p['name']:30} {', '.join(p.get('domains') or [p.get('subdomain', '')])}")
+        return
+    if a.sub == "create":
+        p = api(acc, "POST", base, body={"name": a.project, "production_branch": a.branch})
+        print(f"created: https://{p.get('subdomain')}")
+        return
+    info = pages_project(acc, a.project)
+    if not info:
+        die(f"no Pages project '{a.project}' in this account (see: cfm pages list)")
+    path = f"{base}/{a.project}"
+    current = (info.get("canonical_deployment") or {}).get("id")
+    if a.sub == "info":
+        print(f"project: {info['name']}\nsubdomain: {info.get('subdomain')}\n"
+              f"production branch: {info.get('production_branch')}\ndomains: {', '.join(info.get('domains') or [])}\n"
+              f"source: {(info.get('source') or {}).get('type', 'direct upload')}\nlive deployment: {current}")
+    elif a.sub == "deployments":
+        for d in pages_all(acc, f"{path}/deployments")[:a.limit]:
+            branch = ((d.get("deployment_trigger") or {}).get("metadata") or {}).get("branch", "")
+            print(f"{'*' if d['id'] == current else ' '} {d['id'][:8]}  {d['created_on'][:19]}  "
+                  f"{d.get('environment', ''):10} {branch:12} {(d.get('latest_stage') or {}).get('status', '')}  {d.get('url')}")
+    elif a.sub == "rollback":
+        deps = pages_all(acc, f"{path}/deployments", {"env": "production"})
+        good = [d["id"] for d in deps if (d.get("latest_stage") or {}).get("name") == "deploy"
+                and d["latest_stage"].get("status") == "success"]
+        if a.id:
+            target = next((i for i in good if i.startswith(a.id)), None)
+        else:
+            older = good[good.index(current) + 1:] if current in good else []
+            target = older[0] if older else None
+        if not target:
+            die("no earlier successful production deployment to roll back to (see: cfm pages deployments <project>)")
+        confirm(f"roll '{a.project}' back to deployment {target[:8]}?", a.project, a.yes)
+        api(acc, "POST", f"{path}/deployments/{target}/rollback")
+        print(f"rolled back to {target[:8]}")
+    elif a.sub == "delete":
+        confirm(f"delete Pages project '{a.project}' and ALL its deployments?", a.project, a.yes)
+        api(acc, "DELETE", path)
+        print("deleted")
+    elif a.sub == "domains":
+        for d in api(acc, "GET", f"{path}/domains") or []:
+            print(f"{d['name']:40} {d.get('status')}")
+    elif a.sub == "domain-add":
+        pages_domain_add(acc, info, a.hostname.strip().lower().rstrip("."))
+    elif a.sub == "domain-remove":
+        confirm(f"detach '{a.hostname}' from '{a.project}'?", a.hostname, a.yes)
+        api(acc, "DELETE", f"{path}/domains/{a.hostname}")
+        print("detached (its DNS record was left in place)")
 
 
 # ---------- secrets ----------
@@ -1014,13 +1303,17 @@ def cmd_r2(a):
 # ---------- DNS / routes / custom domains ----------
 
 def find_zone(acc, hostname):
+    return lookup_zone(acc, hostname) or die(f"no zone in this account matches '{hostname}'")
+
+
+def lookup_zone(acc, hostname):
     parts = hostname.split(".")
     for i in range(len(parts) - 1):
         cand = ".".join(parts[i:])
         z = api(acc, "GET", "/zones", query={"name": cand, "account.id": aid(acc)})
         if z:
             return z[0]["id"], cand
-    die(f"no zone in this account matches '{hostname}'")
+    return None
 
 
 def cmd_dns(a):
@@ -1164,6 +1457,26 @@ def media_redirect_rule(hostname, origin, status=302):
     }
 
 
+def host_redirect_rule(source, target, status=301):
+    source, target = (h.strip().lower().rstrip(".") for h in (source, target))
+    if not all(h and re.fullmatch(r"[a-z0-9.-]+", h) for h in (source, target)) or source == target:
+        raise CfError("give two different DNS hostnames")
+    return {
+        "ref": "cfm_host_" + source.replace(".", "_"),
+        "description": f"cfm redirect {source} to {target}",
+        "expression": f'(http.host eq "{source}")',
+        "action": "redirect",
+        "action_parameters": {
+            "from_value": {
+                "target_url": {"expression": f"concat({json.dumps('https://' + target)}, http.request.uri.path)"},
+                "status_code": status,
+                "preserve_query_string": True,
+            }
+        },
+        "enabled": True,
+    }
+
+
 def cmd_redirects(a):
     _, acc = get_account(a.account)
     zid, zone = find_zone(acc, a.zone)
@@ -1176,7 +1489,10 @@ def cmd_redirects(a):
     host = a.hostname.strip().lower().rstrip(".")
     if host != zone and not host.endswith("." + zone):
         die(f"hostname '{host}' is outside zone '{zone}'")
-    rule = media_redirect_rule(host, a.origin, a.status)
+    if a.sub == "host-set":
+        rule = host_redirect_rule(host, a.target, a.status)
+    else:
+        rule = media_redirect_rule(host, a.origin, a.status)
     existing = next((r for r in (entry or {}).get("rules", []) if r.get("ref") == rule["ref"]), None)
     if existing and all(existing.get(k) == rule[k] for k in ("expression", "action", "action_parameters", "enabled")):
         print("already exists, unchanged")
@@ -1196,7 +1512,7 @@ def cmd_redirects(a):
         api(acc, "POST", f"/zones/{zid}/rulesets", body={
             "name": "Redirect rules ruleset", "kind": "zone", "phase": REDIRECT_PHASE, "rules": [rule],
         })
-    print(f"{operation}d media redirect for {host}")
+    print(f"{operation}d redirect for {host}")
 
 
 # ---------- tail (live logs over a websocket) ----------
@@ -1386,6 +1702,28 @@ def build_parser():
     s.add_argument("--no-assets", action="store_true"); s.add_argument("--no-subdomain", action="store_true")
     s.add_argument("--force-account", action="store_true", help="deploy even if wrangler.toml names a different account_id")
 
+    s = add("pages", cmd_pages, help="Cloudflare Pages: projects, direct-upload deploys, rollback, domains")
+    ss = sub(s)
+    ss.add_parser("list", parents=[common])
+    x = ss.add_parser("create", parents=[common]); x.add_argument("project"); x.add_argument("--branch", default="main", help="production branch")
+    x = ss.add_parser("deploy", parents=[common], help="upload a folder of static files")
+    x.add_argument("directory", nargs="?", help="default: pages_build_output_dir in the toml")
+    x.add_argument("-p", "--project", help="default: name in the toml")
+    x.add_argument("-c", "--config", help="wrangler.toml to read name/account_id from")
+    x.add_argument("--branch", help="default: the production branch; any other name makes a preview")
+    x.add_argument("-m", "--message"); x.add_argument("--create", action="store_true", help="create the project if missing")
+    x.add_argument("--static-only", action="store_true", help="publish even though Pages Functions would be left out")
+    x.add_argument("--dry-run", action="store_true")
+    x.add_argument("--force-account", action="store_true", help="deploy even if the toml names a different account_id")
+    x = ss.add_parser("info", parents=[common]); x.add_argument("project")
+    x = ss.add_parser("deployments", parents=[common]); x.add_argument("project"); x.add_argument("--limit", type=int, default=10)
+    x = leaf(ss, "rollback"); x.add_argument("project"); x.add_argument("--id", help="deployment id (prefix ok); default: the previous one")
+    x = leaf(ss, "delete"); x.add_argument("project")
+    x = ss.add_parser("domains", parents=[common]); x.add_argument("project")
+    x = ss.add_parser("domain-add", parents=[common], help="attach a hostname and create its DNS record")
+    x.add_argument("project"); x.add_argument("hostname")
+    x = leaf(ss, "domain-remove"); x.add_argument("project"); x.add_argument("hostname")
+
     s = add("secret", cmd_secret, help="worker secrets")
     ss = sub(s)
     x = ss.add_parser("put"); x.add_argument("worker"); x.add_argument("key"); x.add_argument("--stdin", action="store_true", help="read the value from stdin")
@@ -1453,12 +1791,17 @@ def build_parser():
     x = ss.add_parser("add"); x.add_argument("zone"); x.add_argument("pattern"); x.add_argument("worker")
     x = ss.add_parser("delete"); x.add_argument("zone"); x.add_argument("id_or_pattern")
 
-    s = add("redirects", cmd_redirects, help="list or set zone-level media Redirect Rules")
+    s = add("redirects", cmd_redirects, help="list or set zone-level Redirect Rules")
     ss = sub(s)
     x = ss.add_parser("list"); x.add_argument("zone")
     x = ss.add_parser("media-set", help="create or update a media redirect without replacing other rules")
     x.add_argument("zone"); x.add_argument("hostname"); x.add_argument("origin")
     x.add_argument("--status", type=int, choices=(302, 307), default=302)
+    x.add_argument("--dry-run", action="store_true")
+
+    x = ss.add_parser("host-set", help="redirect one hostname to another, e.g. www to the root domain")
+    x.add_argument("zone"); x.add_argument("hostname"); x.add_argument("target")
+    x.add_argument("--status", type=int, choices=(301, 302, 307, 308), default=301)
     x.add_argument("--dry-run", action="store_true")
 
     s = add("tail", cmd_tail, help="stream a worker's live logs")

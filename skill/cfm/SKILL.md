@@ -32,6 +32,15 @@ cfm deploy --env staging                          # worker named <name>-staging
 ```
 Handles ES modules (relative imports followed), `[vars]`, KV, R2, D1, services, AI/queue/analytics/hyperdrive/vectorize bindings, `[assets]` static files, crons, `routes`, `workers_dev`, limits/placement/observability, and a `*firebase-adminsdk*.json` next to the toml. Existing Worker secrets survive a redeploy. Not supported: npm bundling, Durable Object migrations, `wrangler dev` (use `npx wrangler dev` for those).
 
+## Cloudflare Pages
+```
+cfm pages list | info <p> | deployments <p> | create <p> | rollback <p> [--id X] | delete <p>
+cfm pages deploy <dir> --project <p> [--branch b] [-m msg] [--create] [--dry-run]
+cfm pages domains <p> | domain-add <p> <host> | domain-remove <p> <host>
+cfm redirects host-set <zone> <from-host> <to-host> [--dry-run]     # e.g. www -> root
+```
+Direct Upload of static files, including `_headers` and `_redirects`. Without `--branch` the deploy goes to PRODUCTION. Pages Functions (`_worker.js`, `functions/`) are not supported. `cfm deploy` publishes a Worker, never a Pages project: check `cfm pages list` before deploying a static site.
+
 ## Everyday commands
 ```
 cfm workers list | info <w> | deployments <w> | rollback <w> | delete <w>

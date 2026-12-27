@@ -1,7 +1,7 @@
 # cfm
 
 A multi-account Cloudflare CLI for Windows. One file, Python standard library only, no `pip install`.
-Manage Workers, KV, R2, D1, DNS and custom domains across several Cloudflare accounts.
+Manage Workers, Pages, KV, R2, D1, DNS and custom domains across several Cloudflare accounts.
 
 ## Requirements
 
@@ -79,7 +79,10 @@ with `accounts add` when you need less. Delete the key file when you are done wi
 | `dns zones\|add-zone\|list\|add\|delete\|purge` | Zones, DNS records and cache purge (`add --update` changes an existing record) |
 | `domain <hostname> <worker>` / `domains list\|remove` | Worker custom domains |
 | `routes list\|add\|delete <zone>` | Worker routes |
-| `redirects list\|media-set` | Zone-level media Redirect Rules (`media-set --dry-run` previews) |
+| `redirects list\|media-set\|host-set` | Zone-level Redirect Rules: media paths, or one hostname to another (`--dry-run` previews) |
+| `pages list\|info\|create\|delete\|deployments\|rollback` | Cloudflare Pages projects |
+| `pages deploy <dir> --project <name>` | Direct Upload of static files (`--create`, `--branch`, `--dry-run`); Pages Functions are not supported |
+| `pages domains\|domain-add\|domain-remove` | Pages custom domains (`domain-add` creates the DNS record) |
 | `self-uninstall` | Remove cfm, saved accounts and the `PATH` entry |
 
 Destructive commands ask you to type the name to confirm; add `-y` to skip the prompt in scripts.
@@ -104,7 +107,7 @@ password-like vars.
 ## Compared with wrangler
 
 cfm covers day-to-day Workers operations with many named accounts instead of one login. It does not replace
-`wrangler dev` (local runtime), npm bundling, Durable Object migrations, Pages, Queues consumers, Vectorize,
+`wrangler dev` (local runtime), npm bundling, Durable Object migrations, Pages Functions, Queues consumers, Vectorize,
 Workflows or Containers; use `npx wrangler` for those.
 
 ## Development
